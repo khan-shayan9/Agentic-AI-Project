@@ -1,0 +1,53 @@
+% Architecture figure (source). Build: pdflatex architecture_src.tex
+% then rename architecture_src.pdf -> architecture.pdf (build.sh does this).
+% Based on docs/ARCHITECTURE.md in the repository. Edit labels freely.
+\documentclass[border=2pt]{standalone}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\begin{document}
+\sffamily\footnotesize
+\begin{tikzpicture}[
+  node distance=4mm and 3mm,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, minimum height=7mm},
+  agent/.style={box, fill=blue!8},
+  ver/.style={box, fill=green!10, text width=15mm},
+  dec/.style={box, fill=orange!15},
+  ext/.style={box, fill=gray!12},
+  gap/.style={font=\scriptsize\bfseries, text=red!70!black},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+\node[ext, text width=40mm] (in) {Question $q$ + candidate answer $a$};
+\node[agent, below=of in, text width=40mm] (ev) {Evidence agent\\PubMed search; source PMID\\and near copies blocked};
+\node[ext, left=6mm of ev, text width=13mm] (pm) {PubMed\\E-utilities};
+\node[gap, right=1mm of ev] {G2};
+
+\node[ver, below=6mm of ev] (v2) {Mistral 7B\\(Mistral AI)};
+\node[ver, left=of v2] (v1) {Llama 3.1 8B\\(Meta)};
+\node[ver, right=of v2] (v3) {Phi-4-mini\\(Microsoft)};
+\node[gap, right=1mm of v3] {G1};
+
+\node[dec, below=6mm of v2, text width=40mm] (d1) {Decision: 2-of-3 vote};
+\node[gap, right=1mm of d1] {G3};
+
+\node[agent, below=6mm of d1, text width=40mm] (r2) {Round 2 (no majority only)\\claim query, new abstracts,\\same three verifiers};
+\node[dec, below=of r2, text width=40mm] (d2) {Decision: same vote rule\\abstain if still no majority};
+
+\node[ext, below left=5mm and 4mm of d2, text width=20mm] (out) {Verdict:\\factual / hallucinated};
+\node[ext, below right=5mm and 4mm of d2, text width=20mm] (hr) {Abstain $\rightarrow$\\human review};
+
+\draw[arr] (in) -- (ev);
+\draw[arr, <->] (pm) -- (ev);
+\draw[arr] (ev) -- (v1); \draw[arr] (ev) -- (v2); \draw[arr] (ev) -- (v3);
+\draw[arr] (v1) -- (d1); \draw[arr] (v2) -- (d1); \draw[arr] (v3) -- (d1);
+\draw[arr] (d1) -- node[right, font=\scriptsize]{no majority} (r2);
+\draw[arr] (r2) -- (d2);
+\draw[arr] (d1.west) -| node[pos=0.75, left, font=\scriptsize]{majority} (out.north);
+\draw[arr] (d2) -- (out);
+\draw[arr] (d2) -- (hr);
+
+\begin{scope}[on background layer]
+\node[draw=gray, dashed, rounded corners, inner sep=3mm, fit=(ev)(v1)(v3)(d1)(r2)(d2)
+] {};
+\end{scope}
+\end{tikzpicture}
+\end{document}

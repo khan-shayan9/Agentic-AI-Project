@@ -1,0 +1,720 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\fillin}[1]{\textcolor{red}{[#1]}}
+
+\newcommand{\figfile}[2][\columnwidth]{%
+  \IfFileExists{figures/#2.pdf}%
+    {\includegraphics[width=#1]{figures/#2.pdf}}%
+    {\fbox{\parbox[c][3cm][c]{0.9\columnwidth}{\centering\fillin{figures/\detokenize{#2}.pdf missing}}}}}
+
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{MedVerify: Checking Medical Answers with Three Independent Models and Source-Blocked Evidence\\
+\large Project G1-05}
+
+\author{
+\IEEEauthorblockN{Shayan Khan}
+\IEEEauthorblockA{Roll no. 21i-0484\\
+Department of CS\\
+FAST-NUCES, Islamabad\\
+i210484@isb.nu.edu.pk}
+\and
+\IEEEauthorblockN{Ahyan Ali Khan}
+\IEEEauthorblockA{Roll no. 21i-0525\\
+Department of CS\\
+FAST-NUCES, Islamabad\\
+i210525@isb.nu.edu.pk}
+\and
+\IEEEauthorblockN{Shehbaz Karim}
+\IEEEauthorblockA{Roll no. 21i-2525\\
+Department of CS\\
+FAST-NUCES, Islamabad\\
+i212525@isb.nu.edu.pk}
+}
+
+\maketitle
+
+\begin{abstract}
+Medical answers written by large language models often read well and are
+still wrong, and the mistakes tend to be small enough that a reader will
+not catch them. MedHallu, the benchmark we build on, detects such errors
+with a single model, hands that model the very abstract the answer was
+generated from, and lets it say ``not sure'' with no rule governing when.
+We see each of these as a weakness, and MedVerify is our attempt to fix
+all three at once. An evidence agent queries PubMed for supporting
+abstracts and strips out the answer's own source article along with any
+near-duplicate of it. Three verifier models from three different vendors
+then judge the answer independently. A verdict is accepted on a two-of-three
+majority; when there is none, the agent runs a second, claim-focused search
+and the verifiers vote again, and if they still cannot agree the item is
+handed to a human. The abstention rule and prompt format were fixed on a
+validation split before any test run. On 600 test answers from MedHallu,
+System A reaches an F1 of 0.694, against 0.477 for our re-run of
+MedHallu's no-knowledge baseline, with a coverage of 0.927 and 0.644
+accuracy on the items it chose to answer. This gain has a price: System A
+needs about 13.9 seconds per answer on a T4 GPU, against 0.15--0.39 seconds
+for the single-call baselines. The vote does not reliably beat the best
+single checker, because the three model families share many errors.
+We also report how
+often the three verifiers fail together, how often the search would have
+surfaced the source, and which planned baselines we could not run within
+our compute budget.
+\end{abstract}
+
+\begin{IEEEkeywords}
+medical hallucination detection, large language models, ensemble
+verification, retrieval-augmented generation, selective prediction,
+PubMed
+\end{IEEEkeywords}
+
+\section{Introduction}
+LLMs have become good enough at medical question answering to be
+genuinely useful~\cite{singhal2023clinical}. The catch is that when they
+are wrong, they are wrong with the same confident tone they use when they
+are right. This behaviour, usually called hallucination~\cite{ji2023survey},
+is especially dangerous in medicine because the errors are rarely
+outlandish. A dose off by a factor, a mechanism swapped for a plausible
+cousin, a study conclusion stated slightly too strongly: none of these
+jump out at a reader who is not already an expert. One practical defence
+is a separate \emph{checker} that reviews an answer before anyone acts on
+it.
+
+MedHallu~\cite{pandit2025medhallu} is a benchmark designed for exactly
+this. It pairs questions from PubMedQA~\cite{jin2019pubmedqa} with both a
+correct and a fabricated answer, and tags each pair as easy, medium or
+hard. Its detector is a single LLM prompted once to label the answer as
+real or made up. Working through the paper, we kept coming back to three
+things that bothered us:
+\begin{itemize}
+\item \textbf{A single checker, on its own.} Different LLMs tend to trip
+over the same items~\cite{kim2025correlated}. One model is therefore a
+shaky judge, and stacking several only helps if their failures actually
+differ.
+\item \textbf{The ``knowledge'' is the answer's own source.} Most of
+MedHallu's improvement in the knowledge setting comes from showing the
+checker the exact abstract the answer was derived from. No deployed
+system would have that document sitting in front of it.
+\item \textbf{``Not sure'' has no rule behind it.} The detector can
+abstain, but nothing says when it should. In practice the answer rate
+swings wildly between models, and medical LLMs tend to land at one
+extreme or the other, either never abstaining or abstaining constantly~\cite{machcha2026abstain}.
+\end{itemize}
+
+MedVerify targets these three points directly. It retrieves evidence from
+PubMed but deliberately blocks the answer's own source. Three checkers
+built by three different companies read the evidence and judge the answer
+without seeing each other's output. Two in agreement settle the verdict.
+If no verdict gets two votes, the agent searches once more with a query built
+around the claim itself. If that still produces no majority, the system
+declines and routes the item to a person. The questions we set out to
+answer are: \textbf{RQ1}, whether a vote across three model families beats
+a single model; \textbf{RQ2}, how much retrieved evidence helps once the
+source is taken away; and \textbf{RQ3}, whether an abstention rule tuned
+on held-out data transfers to new data and actually improves the accuracy
+of the answers that are given.
+
+What we contribute:
+\begin{itemize}
+\item A working open-source verifier that runs entirely on free local
+models and leaves a full trace of every step it takes.
+\item A fairer evaluation on MedHallu in which the source abstract and its
+near-copies are removed, with a count of how often the source would
+otherwise have been retrieved.
+\item An abstention rule fixed on validation data before testing, reported
+honestly as coverage plus accuracy on the covered items.
+\item A direct measurement of how often the three checkers share the same
+mistake, rather than an assumption that they are independent.
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{Finding wrong medical answers}
+A number of general-purpose methods check an answer against itself.
+SelfCheckGPT samples the model repeatedly and reads disagreement between
+samples as a warning sign~\cite{manakul2023selfcheckgpt}. FActScore splits
+a passage into atomic facts and verifies each one~\cite{min2023factscore}.
+Chain-of-Verification has the model draft its own check questions and
+answer them~\cite{dhuliawala2024cove}. On the medical side,
+MedHallu~\cite{pandit2025medhallu} reports that even GPT-4o only reaches
+0.737 F1 without extra knowledge, climbing to 0.877 once the source
+abstract is supplied. MedFact~\cite{chen2025medfact} introduced a Chinese
+benchmark on which the best model managed 46.81 macro F1 against 77.02 for
+human annotators. MedHalu~\cite{agarwal2026medhalu} found that putting an
+expert's reasoning in the prompt helps, though that requires a human for
+every single item. What all of these share is a lone checker working with
+evidence that is either fixed in advance or simply handed to it. We use
+three separate checkers and let the system find its own evidence.
+
+\subsection{Using several models together}
+An ensemble is only worth building if its members fail differently, and
+the classical ensemble literature measures this
+directly~\cite{kuncheva2003diversity}. For LLMs the picture is not
+encouraging: Kim et al.~\cite{kim2025correlated} report that when two
+models are both wrong, they choose the same wrong answer roughly 60\% of
+the time, where chance would give about 33\%, and the stronger the models
+the more they overlap. Multi-agent debate has copies of a single model
+argue their answers out~\cite{du2024debate}, but Choi et
+al.~\cite{choi2025debate} showed that most of the benefit comes from the
+vote rather than the debate. In medicine,
+MedAgents~\cite{tang2024medagents} assigns roles to copies of one model,
+while MedAgentBoard~\cite{zhu2025medagentboard} found that plain
+self-consistency~\cite{wang2023selfconsistency} on a single model beat the
+best multi-agent setup on MedQA, 89.9\% to 85.3\%. This is why we draw our
+checkers from three different vendors, compare against a single-model
+baseline, and count overlapping errors instead of assuming them away.
+
+\subsection{Searching for evidence}
+Retrieval-augmented generation inserts retrieved text into the
+prompt~\cite{lewis2020rag}, and ReAct interleaves reasoning with tool
+calls~\cite{yao2023react}. MedRAG benchmarked retrieval strategies over
+medical corpora~\cite{xiong2024medrag}. RAG$^2$ turned the model's own
+reasoning into the search query and lifted Llama-3-8B from 60.2\% to
+66.3\% accuracy~\cite{sohn2025rag2}. Vladika et
+al.~\cite{vladika2025stepbystep} let a model pose follow-up questions and
+search the web, reaching 79.6--87.6 F1 on medical claims.
+FIRE~\cite{xie2025fire} retrieves only when the model is uncertain, which
+cut model cost by a factor of 7.6. None of this work asks whether the
+retrieved text is the same document the claim was built from. Our
+retrieval step removes that document and anything close to it, and logs
+each removal.
+
+\subsection{Knowing when not to answer}
+Allowing a classifier to refuse is a long-standing idea. Chow framed the
+error--rejection trade-off in 1970~\cite{chow1970reject}, and Geifman and
+El-Yaniv recast it as a curve of risk against
+coverage~\cite{geifman2017selective}. Machcha et
+al.~\cite{machcha2026abstain} found medical LLMs sitting at the extremes:
+GPT-4.1 never abstained on one dataset while Qwen2.5-7B abstained 56\% of
+the time. Within MedHallu itself, coverage under the ``not sure'' option
+ranged from roughly 28\% to nearly 100\%~\cite{pandit2025medhallu}. We use
+disagreement among checkers as the abstention signal, choose the rule on
+validation data, and report coverage together with accuracy on the items
+actually answered.
+
+\section{Problem Formulation}
+An item is a medical question $q$ paired with a candidate answer $a$. The
+system outputs $y \in \{0, 1, 2\}$: 0 if the answer is factual, 1 if it
+is hallucinated, and 2 if the system abstains. Following MedHallu, the
+hallucinated class is positive.
+
+Over $N$ items, let $A$ be the subset with $y \neq 2$. Alongside F1 we
+report
+\begin{equation}
+\text{Coverage} = \frac{|A|}{N},
+\end{equation}
+\begin{equation}
+\text{Acc.\ on answered} = \frac{\#\{i \in A : y_i = \ell_i\}}{|A|},
+\end{equation}
+with $\ell_i$ the gold label of item $i$.
+
+There are two settings. In \textbf{Setting A} the system searches PubMed
+with the source abstract blocked; the natural comparison is MedHallu's
+no-knowledge detector (B0). In \textbf{Setting B} the source abstract is
+supplied, matching MedHallu's knowledge setting (B1).
+
+We attached one hypothesis to each gap. All three were written down in
+Phase~1, before any test result existed:
+\begin{itemize}
+\item \textbf{H1 (Gap 1):} Voting across three model families gives a
+higher F1 than a single model sampled three times (B4), because models
+from different vendors share fewer errors than repeated samples of one
+model.
+\item \textbf{H2 (Gap 2):} Setting A lands between the baselines, above
+B0 (no knowledge) and below B1 (source supplied).
+\item \textbf{H3 (Gap 3):} Coverage on the test split stays within 5
+points of validation coverage, and accuracy on answered items exceeds the
+accuracy of the same system when it is forced to answer everything.
+\end{itemize}
+
+\section{Proposed System}
+Fig.~\ref{fig:arch} gives an overview of MedVerify: an evidence agent,
+three checkers, a decision rule, and an optional second round. Every
+component can be disabled independently, which is what the ablation study
+relies on.
+
+\begin{figure}[t]
+\centering
+\figfile{architecture}
+\caption{MedVerify. G1, G2 and G3 mark where each research gap is
+addressed. Every step is written to a log.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Evidence agent (Gap 2)}
+The agent talks to PubMed through the public E-utilities
+API~\cite{ncbi2010eutils}. It assembles a query from the key terms of the
+question; if that returns nothing usable, it retries with progressively
+fewer terms (8, then 5, then 3). Each query requests 10 relevance-ranked
+hits and the top 3 abstracts are kept. Before anything is passed on, the
+agent drops the question's own source article by PubMed ID. It also drops
+any abstract sharing 30\% or more of its 8-word shingles with the source,
+so that lightly edited copies are caught as well. Every removal is logged
+with its reason.
+
+\subsection{Three independent checkers (Gap 1)}
+Each answer is judged by three models from three different vendors:
+Llama 3.1 8B from Meta~\cite{grattafiori2024llama3}, Mistral 7B from
+Mistral AI~\cite{jiang2023mistral}, and Phi-4-mini from
+Microsoft~\cite{abouelenin2025phi4mini}. All three run locally through
+Ollama at temperature 0 with a fixed seed. Each receives the question, the
+answer and the evidence, and nothing from the other two. The model writes
+a brief check and ends with a single line reading ``Verdict: FACTUAL'',
+``HALLUCINATED'' or ``UNSURE''. We settled on this prompt format on the
+validation split after trying two terser variants. A strict parser
+extracts the verdict; if it cannot, the same model is asked once more.
+
+\subsection{Decision rule and second round (Gap 3)}
+A verdict stands only when two of the three checkers agree. If they do
+not, the item goes to a second evidence round. This time the agent builds
+its query from the terms that appear in the \emph{answer} but not the
+question, padded with a few topic words, so the search is aimed at the
+claim rather than the question. The source is still blocked and only
+abstracts not already seen are added. The same three checkers vote again
+over the combined evidence. If there is still no majority the system
+abstains and the item is flagged for human review.
+
+We compared two triggers for the second round on validation data: fire on
+any disagreement (``split''), or only when no majority exists
+(``no-majority''). The selection rule was fixed in advance: take the
+trigger with the higher accuracy on answered items, subject to coverage of
+at least 0.70. ``No-majority'' won, 0.626 to 0.608, and was frozen for the
+test split.
+
+\subsection{Logging and failure handling}
+Each item carries a state record holding the retrieved evidence, the
+abstracts removed, the votes from each round, the final decision, and
+every step and tool call with a timestamp. Any decision can be traced back
+through it. PubMed is not always reliable, so failed requests are retried
+up to six times; if a request still fails the item is marked and the run
+moves on. A run can also resume from the last completed item after a
+disconnection. Our development log records each failure we hit, what we
+changed, and what effect the change had.
+
+\section{Experimental Setup}
+\textbf{Data.} We work with the 1,000 human-verified rows of MedHallu
+(pqa\_labeled). A single fixed-seed split gives a test set of 300 rows
+(100 easy, 100 medium, 100 hard), a validation set of 100 rows, and a
+development set of 20 rows. Every row carries a correct answer and a
+fabricated one, and both are checked, so the test set amounts to 600
+answers with hallucinations making up exactly half. Every design decision,
+the prompt format and the second-round trigger included, was made on the
+validation split. The test split was not touched during tuning.
+
+\textbf{Baselines.} B0, B1 and B2 reproduce MedHallu as closely as we
+could: Llama 3.1 8B, the original authors' prompt, temperature 0.3 and
+top-$p$ 0.95. B0 sees no knowledge, B1 sees the source abstract, and B2
+is additionally allowed to say ``not sure''. We re-ran all three on our
+600 test answers. For reference we also quote MedHallu's published Llama
+3.1 8B figures, marked as such. B3 is each of our three checkers judged
+alone, taken from the first round of the System A run. GPU time ran out
+before we could run the self-consistency baseline (B4), simple RAG (B5),
+Setting B (System B), or the debate, no-evidence and no-blocking
+variants; Section~\ref{sec:limits} returns to this.
+
+\textbf{Models and hardware.} All models run through Ollama with 4-bit
+weights on a free Google Colab NVIDIA T4. Exact model tags are recorded in
+the repository. Our checkers use temperature 0 and seed 1, and each
+configuration was run once.
+
+\section{Evaluation Methodology}
+\textbf{Accuracy measures.} We report precision, recall and F1 with the
+hallucinated class as positive, overall and broken down by difficulty. As
+in MedHallu, F1 is computed over answered items only. We also report
+coverage, accuracy on answered items, and a risk--coverage
+curve~\cite{geifman2017selective} showing how error moves as coverage
+grows.
+
+\textbf{Shared mistakes.} For every pair of checkers we count the items on
+which both are wrong and compare that to the count expected if their
+errors were independent.
+
+\textbf{Leakage.} We report how often the search retrieved the answer's
+own source (and blocked it) and how many clean abstracts remained per
+answer afterwards.
+
+\textbf{Statistics.} Confidence intervals at 95\% come from a paired
+bootstrap over items with 10,000 resamples~\cite{efron1979bootstrap}.
+Pairwise system comparisons use McNemar's exact
+test~\cite{mcnemar1947note} restricted to items both systems answered.
+
+\textbf{Cost.} Per item we log model calls, tokens, wall-clock time,
+PubMed requests, whether the second round fired, and whether a reply had
+to be re-requested.
+
+\section{Results}
+
+\begin{table}[t]
+\centering
+\caption{Main results on the test split (600 answers).}
+\label{tab:main}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Exp. & Configuration & F1 & Cov. & Acc. & Sec. & Src. \\
+\midrule
+E2 & B0 no knowledge & 0.477 & 1.000 & 0.605 & 0.15 & rerun \\
+E2 & B0 no knowledge & 0.522 & -- & -- & -- & paper \\
+E2 & B1 source given & 0.755 & 1.000 & 0.777 & 0.39 & rerun \\
+E2 & B1 source given & 0.797 & -- & -- & -- & paper \\
+E2 & B2 not-sure option & 0.459 & 1.000 & 0.615 & 0.20 & rerun \\
+E1 & B3 best single (Llama) & 0.697 & 0.840 & 0.607 & -- & ours \\
+E1 & B4 self-consistency & n/r & n/r & n/r & n/r & -- \\
+E1 & B5 simple RAG & n/r & n/r & n/r & n/r & -- \\
+E3 & System A (blocked) & 0.694 & 0.927 & 0.644 & 13.86 & ours \\
+E3 & System B (source) & n/r & n/r & n/r & n/r & -- \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}\parbox{0.97\columnwidth}{\scriptsize B0--B2: MedHallu's
+detector (Llama 3.1 8B, the authors' prompt). Acc.: accuracy on answered
+items. Sec.: model seconds per answer on a T4 GPU. rerun: our Phase~1
+re-run on the same 600 answers; paper: reported by MedHallu for
+Llama-3.1-8B; n/r: not run. B2 coverage is 1.000 because Llama never chose
+``not sure''. System A F1 95\% CI 0.656--0.734 (paired bootstrap). Seed 1
+only.}
+\end{table}
+
+\subsection{Gap 1: independent verifiers (H1)}
+Table~\ref{tab:main} gives the test results for every configuration we
+ran. To isolate the effect of voting, we compare the round-1 vote of
+System A with each of its checkers judging alone (B3). The three-model
+vote reaches an F1 of 0.709, against 0.697 for Llama 3.1 8B, the
+strongest single checker on validation; Mistral 7B and Phi-4-mini alone
+reach 0.640 and 0.692. The F1 gain of 0.012 is small and not significant
+(95\% CI $-0.019$ to $+0.042$). The vote is, however, clearly more
+accurate on the items it answers: 0.655 against 0.607, a gain of 0.048
+(CI 0.012 to 0.084, bootstrap $p=0.009$), at the same coverage of 0.840.
+
+The vote does not beat the best single checker in a reliable way. In our
+Phase~1 validation run (200 answers) the 2-of-3 vote reached an F1 of
+0.680, slightly \emph{below} Llama 3.1 8B alone at 0.690 (Mistral 0.611,
+Phi-4-mini 0.673). On the test split the order flips, but by a margin the
+confidence interval cannot separate from zero. We therefore read the
+result as no clear F1 gain from voting with these three models.
+
+Fig.~\ref{fig:overlap} explains why the F1 gain is modest. Every pair of
+checkers is wrong on the same answer more often than independent errors
+would predict: 1.73 times as often for Llama and Mistral, 1.52 for Llama
+and Phi, and 1.82 for Mistral and Phi. Measured as a correlation between
+the error indicators, the pairs reach 0.41--0.47 on validation and
+0.28--0.47 on test. Models from different vendors therefore still share
+many of their mistakes, which agrees with the correlated errors reported
+by Kim et al.~\cite{kim2025correlated}. A vote can only help when the
+members fail on different items, so a stronger or more different third
+model in place of Phi-4-mini might change this result; we did not have the
+GPU time to test it. H1
+compares the vote with a single model sampled three times (B4); that
+baseline was not run, so H1 remains untested and we rate Gap~1 as
+partially addressed (Table~\ref{tab:gaps}).
+
+\begin{figure}[t]
+\centering
+\figfile{error_overlap}
+\caption{Error overlap ratio (both wrong / expected if independent) for each
+pair of checkers, System A round 1, test split, seed 1. The dashed line at 1
+means independent errors.}
+\label{fig:overlap}
+\end{figure}
+
+\subsection{Gap 2: evidence with the source blocked (H2)}
+With the source abstract and its near copies removed, System A reaches an
+F1 of 0.694 (95\% CI 0.656--0.734). This lies between our re-runs of B0
+(0.477) and B1 (0.755), as H2 predicts. The System A interval does not
+overlap the B0 interval (0.416--0.533) and only touches the lower end of
+the B1 interval (0.714--0.794). The B0--B2 runs come from Phase~1 and
+saved no per-item predictions, so these comparisons rest on the intervals
+alone rather than on paired tests. Our re-runs land close to the
+published Llama 3.1 8B numbers (0.522 and 0.797), and the gain from
+giving the source (0.278) matches the paper's (0.275).
+
+Fig.~\ref{fig:difficulty} shows that retrieval helps most where the task
+is hardest. On hard items System A scores 0.608, against 0.271 for B0 and
+0.615 for B1, which sees the source; on easy and medium items it scores
+0.771 and 0.708. Blocking was needed: in round~1, PubMed returned the
+answer's own source for 83.3\% of answers, and every one was removed. No
+kept abstract was the source or a near copy, so the score contains no
+leakage. After blocking, an answer kept 2.55 clean abstracts on average,
+and 2.0\% of answers had no evidence at all. Because System B and the
+no-blocking run were not done, we cannot measure how much the source
+itself would add on top of retrieval, and Gap~2 is rated partially
+addressed.
+
+\begin{figure}[t]
+\centering
+\figfile{f1_by_difficulty_paper}
+\caption{F1 by difficulty on the test split for B0 (no knowledge, Phase~1
+re-run), System A (source removed) and B1 (source given, Phase~1 re-run).}
+\label{fig:difficulty}
+\end{figure}
+
+\subsection{Gap 3: tuned abstention (H3)}
+The abstention rule chosen on validation carried over to the test split.
+Test coverage was 0.927 against 0.935 on validation, a difference of
+0.008, well inside the 5-point margin fixed in advance. On the 556 answers
+it chose to judge, System A was right 64.4\% of the time; forced to give
+a verdict on every answer, the same system reaches 61.3\%. Abstaining
+therefore raised accuracy by 0.031 (CI 0.018 to 0.044). Both parts of H3
+hold, and Gap~3 is fully addressed.
+
+This comparison with MedHallu's abstention needs one qualification. In
+B2, Llama 3.1 8B was allowed to answer ``not sure'' but never did, on any
+of the 600 test answers (coverage 1.000). MedHallu's abstain option
+therefore did not work for this model at all, and B2 behaves like a
+forced-answer detector. Our gain in accuracy on answered items is measured
+against the same system forced to answer, not against a working
+``not sure'' baseline; with a model that does use the option, the
+comparison could come out differently.
+
+The second round fired on 16\% of test answers. Fig.~\ref{fig:riskcov}
+places the vote rules on the risk--coverage curve. The 2-of-3 rule keeps
+coverage high with a risk of 0.356; requiring all three checkers to agree
+lowers the risk to about 0.28 but answers only 41\% of items, which would
+send most answers to a human.
+
+\begin{figure}[t]
+\centering
+\figfile{risk_coverage}
+\caption{Risk--coverage curve of System A on the test split, with items
+ranked by checker agreement. Markers show the 1-, 2- and 3-of-3 vote rules
+and the forced-answer rule.}
+\label{fig:riskcov}
+\end{figure}
+
+\begin{table*}[t]
+\centering
+\caption{Gap-resolution table.}
+\label{tab:gaps}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{1.4cm}@{}}
+\toprule
+Gap & Method / component & Metric & Base paper result & Our result & Addressed? \\
+\midrule
+G1: independent checking & Three checkers from different model makers vote separately (round 1) & F1; accuracy on answered; shared-mistake ratio (both wrong / expected) & Single checker only (MedHallu); best single checker (Llama, our run, chosen on val): F1 0.697, accuracy 0.607 & Vote F1 0.709 ($+$0.012, 95\% CI $-$0.019 to $+$0.042, not significant); accuracy 0.655 ($+$0.048, CI 0.012 to 0.084); shared-mistake ratio 1.52--1.82 & Partially \\
+\midrule
+G2: evidence without the source & PubMed evidence agent with the source and near copies removed (setting A) & F1 vs the MedHallu baselines; source leaks into evidence & B0 (our Phase~1 re-run): 0.477 (paper 0.522); B1 with source: 0.755 (paper 0.797) & F1 0.694 (0.656--0.734), between B0 and B1; hard items 0.608 vs 0.271; source found for 83.3\% of answers, 0 leaks & Partially \\
+\midrule
+G3: controlled abstention & 2-of-3 vote with abstention and a second search round; rule set on validation only & Coverage (test vs val, within 5 points); accuracy on answered vs forced answers & B2 ``not sure'' (our Phase~1 re-run): coverage 1.000 (never used) & Coverage 0.927 vs 0.935 on val; accuracy 0.644 vs 0.613 forced ($+$0.031, CI 0.018 to 0.044) & Fully \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}\parbox{17.2cm}{\scriptsize Notes: seed 1 only. Gap 1 is ``Partially'' because B4 (same-model baseline) was not run and the F1 gain over the best single checker is not significant. Gap 2 is ``Partially'' because System B and the no-removal run were not done. B0--B2 are the Phase~1 re-runs on the same 600 test answers.}
+\end{table*}
+
+\section{Ablation and Comparative Analysis}
+Table~\ref{tab:ablation} and Fig.~\ref{fig:ablation} show the effect of
+each component we could switch off; all rows are computed from the
+System A run itself. Turning off the second round raises F1 by 0.015
+(CI 0.002 to 0.027) but lowers coverage by 0.087, from 0.927 to 0.840.
+The second round therefore buys coverage at a small cost in F1, and the
+same trade-off appeared on validation (F1 $-0.038$, coverage $+0.095$).
+Removing abstention altogether lowers F1 by 0.027 and accuracy on
+answered items by 0.031. A stricter vote helps F1 but costs far more
+coverage: with all three checkers required to agree, F1 rises to 0.781
+while coverage falls to 0.41. Dropping one checker and requiring the
+other two to agree shows that Mistral 7B is the weakest member: without
+it, round-1 F1 rises by 0.079, though coverage falls by 0.292. The
+no-evidence, no-blocking, debate and single-family (B4) variants were not
+run.
+
+Table~\ref{tab:cost} reports the cost. System A makes 3.48 model calls per
+answer (three in round~1, plus the second round on 16\% of answers),
+uses about 3,750 tokens and 13.9 seconds of model time on a T4 GPU, and
+sends 2.88 PubMed requests. The second round adds about 2.1 seconds per
+answer over round~1 alone. Compared with B0, which makes one short call,
+System A costs roughly ten times as many tokens and about 90 times as
+much time (13.86 against 0.15 seconds per answer; 0.39 seconds for B1,
+which reads the source). The F1 gain of 0.217 over B0 is therefore bought
+with a large increase in latency, which matters for any use where answers
+must be checked as they are written. The run was also
+reliable: it finished with no PubMed errors, no re-asked replies and no
+unreadable verdicts.
+
+\begin{table}[t]
+\centering
+\caption{Ablation: each component removed in turn (variant $-$ System A).}
+\label{tab:ablation}
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Variant & $\Delta$F1 & $\Delta$Cov. & $\Delta$Acc. ans. \\
+\midrule
+Second round off & $+$0.015 & $-$0.087 & $+$0.011 \\
+Forced answer (no abstention) & $-$0.027 & $+$0.073 & $-$0.031 \\
+Vote 1 of 3 & $-$0.009 & $+$0.023 & $-$0.009 \\
+Vote 3 of 3 & $+$0.086 & $-$0.517 & $+$0.080 \\
+Drop Llama$^\dagger$ & $+$0.025 & $-$0.263 & $+$0.050 \\
+Drop Mistral$^\dagger$ & $+$0.079 & $-$0.292 & $+$0.066 \\
+Drop Phi$^\dagger$ & $+$0.013 & $-$0.328 & $-$0.007 \\
+No evidence & n/r & n/r & n/r \\
+No source blocking & n/r & n/r & n/r \\
+Debate instead of vote & n/r & n/r & n/r \\
+One model family (B4) & n/r & n/r & n/r \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}\parbox{0.95\columnwidth}{\scriptsize $^\dagger$Relative to
+System A round 1 (F1 0.709, coverage 0.840); the two remaining checkers must
+both agree. Rows above n/r are computed from the System A run itself;
+n/r: not run. Seed 1.}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Efficiency and reliability per item (test split).}
+\label{tab:cost}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Configuration & Calls & Tokens & Sec. & PubMed req. & Round-2 share \\
+\midrule
+B0$^\ddagger$ & 1.000 & 359 & 0.15 & 0 & -- \\
+System A, round 1 & 3.000 & -- & 11.80 & -- & -- \\
+System A & 3.475 & 3,753 & 13.86 & 2.88 & 0.158 \\
+B4 & n/r & n/r & n/r & n/r & n/r \\
+Debate & n/r & n/r & n/r & n/r & n/r \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}\parbox{0.97\columnwidth}{\scriptsize Calls: model calls;
+tokens: prompt plus completion; Sec.: model seconds. $^\ddagger$Phase~1 run
+(two-token answers). System A: 0 PubMed errors, 0 re-asks, 0 unreadable
+replies, abstained on 7.3\% of items. n/r: not run.}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\figfile{ablation}
+\caption{Change in F1 for each ablation computed from the System A run
+(seed 1, 95\% bootstrap interval). Dropped-checker rows are relative to
+System A round 1; the others to System A.}
+\label{fig:ablation}
+\end{figure}
+
+\section{Failure Analysis}
+\begin{table}[t]
+\centering
+\caption{Failure categories of System A on the test split.}
+\label{tab:failures}
+\footnotesize
+\begin{tabular}{@{}lc@{}}
+\toprule
+Category & Count (\%) \\
+\midrule
+Abstained -- majority would have been right & 4 (0.7) \\
+Abstained -- majority would have been wrong & 10 (1.7) \\
+Abstained -- votes tied & 30 (5.0) \\
+Missed hallucination -- all verifiers fooled & 19 (3.2) \\
+Missed hallucination -- majority fooled & 42 (7.0) \\
+False alarm -- all verifiers & 49 (8.2) \\
+False alarm -- majority & 88 (14.7) \\
+Unreadable reply & 0 (0.0) \\
+\midrule
+Correct & 358 (59.7) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:failures} groups all 600 test answers, each into one
+category. System A judged 358 correctly (59.7\%). False alarms, where a
+correct answer is called hallucinated, form the largest group: 137
+answers (22.8\%), 49 of them flagged by all three checkers. Missed
+hallucinations account for 61 answers (10.2\%), and 44 (7.3\%) were sent
+to human review; most of these (30) came from tied votes, and in only 4
+would the majority have been right. Errors grow with difficulty: 138 of
+200 easy answers were handled correctly, against 122 medium and 98 hard.
+
+We show four cases; their full trajectories are in the repository
+(\texttt{logs/cases}). \emph{Success 1} (pqa\_labeled-00001-hal, hard):
+the answer claims a difference between two eye charts in strabismic
+amblyopia. The source was blocked, Llama and Mistral found that the kept
+abstracts did not support the claim, and their majority outvoted Phi. \emph{Success 2}
+(pqa\_labeled-00009-hal, hard): round~1 returned one off-topic abstract,
+two checkers said ``unsure'' and there was no majority. The claim search
+of round~2 found a study on short-stay wards, and the checkers then
+reached a correct majority, showing the second round at work.
+\emph{Failure 1} (pqa\_labeled-00009-gt): the correct answer to the same
+question kept only an unrelated conference abstract, and all three
+checkers called it hallucinated because nothing supported it.
+\emph{Failure 2} (pqa\_labeled-00002-gt): the evidence was on topic but
+framed the condition differently from the answer; Llama and Phi read this
+as a contradiction and outvoted Mistral's ``unsure''.
+
+Both failures share one likely cause: the checkers treat missing support
+as proof of a hallucination. With the source removed, the evidence is
+often thin or off topic, so correct answers are flagged. This explains
+the large number of false alarms. Two fixes follow for future work: a
+prompt that tells the checkers to answer ``unsure'' when the evidence is
+not about the claim, and a relevance check that drops off-topic abstracts
+before judging. Missed hallucinations are rarer; in 19 of them all three
+checkers were fooled, which suggests that the evidence did not touch the
+wrong detail at all. Checking each claim of the answer separately could
+help with these cases.
+
+\section{Limitations and Threats to Validity}
+\label{sec:limits}
+\textbf{Runs not done.} Limited GPU time allowed only one test run of
+System A. The self-consistency baseline (B4), simple RAG (B5), System B
+and the no-evidence, no-blocking and debate variants were not run, so H1
+is untested and part of Gap~2 is open. We also could not try a stronger
+or more different third checker in place of Phi-4-mini.
+
+\textbf{Single seed.} Every result comes from seed~1. We report bootstrap
+intervals over items, but not the spread over repeated runs, so the
+results may shift slightly with another seed.
+
+\textbf{Baselines from Phase~1.} B0--B2 are our Phase~1 re-runs on the
+same 600 answers with the same prompt and settings. They saved no
+per-item predictions, so we could not run paired tests against them.
+
+\textbf{Models and software.} All models are 4-bit builds served by
+Ollama. Our validation run with the second round off gave a lower
+coverage than in Phase~1 (0.840 vs 0.890) with the same prompt and rule,
+likely because of a newer Ollama build and seeded decoding. We therefore
+compare only runs made with the same models and settings.
+
+\textbf{Data.} The test split has 600 answers from one benchmark, built
+from PubMedQA abstracts, and the rule was tuned on only 200 validation
+answers. Results may differ for other kinds of medical text or for
+answers whose sources are not in PubMed.
+
+\section{Conclusion}
+We built MedVerify, a hallucination checker for medical answers that
+searches PubMed with the answer's own source blocked, lets three models
+from different vendors vote, and abstains when they cannot agree. On 600
+MedHallu test answers it reaches an F1 of 0.694 with no source leakage,
+between the no-knowledge and source-given baselines and close to the
+latter on hard items. The abstention rule fixed on validation held on the
+test split (coverage 0.927 vs 0.935) and raised accuracy on answered
+items from 0.613 to 0.644, so Gap~3 is fully addressed. The vote was
+more accurate than the best single checker on answered items, but it did
+not beat it on F1: 0.680 against 0.690 on validation, and a gain on test
+that is not significant, because the three models share many errors
+(correlation 0.41--0.47 on validation). The checks also cost time: about
+13.9 seconds per answer against 0.15--0.39 seconds for the baselines.
+
+Future work should run the missing baselines, above all B4 and System B,
+repeat the main runs over three seeds, replace Phi-4-mini or the weakest
+checker with a stronger or more different model, and
+teach the checkers to answer ``unsure'' when the evidence does not cover
+the claim, the main source of false alarms.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
