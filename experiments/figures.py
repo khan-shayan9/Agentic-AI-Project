@@ -65,8 +65,11 @@ def risk_coverage_figure(rep, folder: Path) -> Optional[str]:
     if run is None:
         return None
     curve = risk_coverage(rep.items, agreement_confidence(run.states))
+    # agreement takes only a few values; inside a tie the order is arbitrary, so plot one point per level
+    curve = [p for p, nxt in zip(curve, curve[1:] + [None]) if nxt is None or nxt["threshold"] != p["threshold"]]
     fig, ax = plt.subplots(figsize=(WIDTH, 2.3))
-    ax.plot([p["coverage"] for p in curve], [p["risk"] for p in curve], color=OKABE_ITO[0], lw=1, label="System A (agreement)")
+    ax.plot([0] + [p["coverage"] for p in curve], [curve[0]["risk"]] + [p["risk"] for p in curve], color=OKABE_ITO[0], lw=1,
+            drawstyle="steps-pre", label="System A (agreement)")
     markers = {1: "v", 2: "o", 3: "^"}
     for k in (1, 2, 3):
         m = side_metrics(rep.items, side_min_agree(run, k), n_boot=0)
@@ -82,7 +85,7 @@ def risk_coverage_figure(rep, folder: Path) -> Optional[str]:
     ax.set_ylabel("Risk (error rate on answered)")
     ax.set_xlim(0, 1.02)
     ax.set_ylim(bottom=0)
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="lower right")
     return _save(fig, folder, "risk_coverage")
 
 
@@ -112,7 +115,8 @@ def error_overlap_figure(rows: list[dict], folder: Path) -> Optional[str]:
     ax.set_ylabel("Error overlap ratio\n(both wrong / expected)")
     handles, labels = ax.get_legend_handles_labels()
     unique = dict(zip(labels, handles))
-    ax.legend(unique.values(), unique.keys(), frameon=False)
+    if len(unique) > 1:  # one pair type needs no legend
+        ax.legend(unique.values(), unique.keys(), frameon=False)
     return _save(fig, folder, "error_overlap")
 
 
@@ -127,7 +131,10 @@ def ablation_figure(rows: list[dict], folder: Path) -> Optional[str]:
         ax.errorbar(mid, y, xerr=[[mid - low], [high - mid]], fmt="o", ms=3, color=OKABE_ITO[0], ecolor=OKABE_ITO[0],
                     elinewidth=0.8, capsize=1.5)
     ax.axvline(0, color="black", lw=0.7, ls="--")
-    ax.set_yticks(ys, [r["component"] for r in rows])
+    names = {f"Drop {k} ": f"Drop {v} " for k, v in VERIFIER.items()}
+    labels = [next((r["component"].replace(k, v) for k, v in names.items() if r["component"].startswith(k)), r["component"])
+              for r in rows]
+    ax.set_yticks(ys, labels)
     ax.set_xlabel("Change in F1 vs reference (seed 1, 95% bootstrap interval)")
     return _save(fig, folder, "ablation")
 
